@@ -1,6 +1,6 @@
 // 앱 화면 파일을 저장해 두었다가 인터넷이 없을 때 대신 내줌.
 // 평소엔 항상 네트워크에서 최신 버전을 받고, 실패할 때만 저장본 사용.
-const CACHE = 'diary-shell-v3';
+const CACHE = 'diary-shell-v4';
 const SHELL = [
   './',
   './index.html',

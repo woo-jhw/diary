@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="style.css?v=3">
+<link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
 
@@ -47,6 +47,7 @@
           <path d="M6 8l4 4 4-4"/>
         </svg>
       </button>
+      <button id="thisMonthBtn" class="this-month-chip hidden" type="button">이번 달</button>
       <div class="header-actions">
         <button id="prevMonth" class="icon-btn desktop-nav" type="button" aria-label="이전 달">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
@@ -59,6 +60,9 @@
         <button id="searchBtn" class="icon-btn" type="button" aria-label="검색" title="검색">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4.2-4.2"/></svg>
         </button>
+        <button id="moreBtn" class="icon-btn" type="button" aria-label="설정 및 백업" title="설정 및 백업">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="5.5" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="18.5" r="1.4" fill="currentColor"/></svg>
+        </button>
       </div>
     </header>
 
@@ -68,6 +72,12 @@
       <span class="tab-spacer"></span>
       <button id="photoOnlyBtn" class="filter-chip hidden" type="button" aria-pressed="false">사진만</button>
     </div>
+
+    <button id="onThisDay" class="memory-bar hidden" type="button">
+      <span class="memory-tag" id="memoryTag">1년 전 오늘</span>
+      <span class="memory-text" id="memoryText"></span>
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5l5 5-5 5"/></svg>
+    </button>
 
     <div id="searchBar" class="hidden">
       <div class="search-input-wrap">
@@ -87,11 +97,12 @@
 
     <div id="feedView" class="hidden">
       <div id="feedList"></div>
+      <div id="feedSentinel"></div>
     </div>
 
     <div id="status">
       <span id="statusText"></span>
-      <button id="logoutBtn" type="button">로그아웃</button>
+      <span id="statusRight"></span>
     </div>
 
     <div id="bottomDock">
@@ -152,7 +163,7 @@
     </div>
 
     <div class="body hidden" id="dayBody">
-      <div class="day-sheet">
+      <div class="day-sheet" id="daySheet">
         <div id="dayTitle">
           <div class="day-meta-row">
             <small id="dayYm"></small>
@@ -164,7 +175,7 @@
         <div id="photosWrap" class="hidden">
           <div class="photos-head">
             <span id="photosCount"></span>
-            <span class="photos-hint">사진을 누르면 크게 보기 및 순서 변경</span>
+            <span class="photos-hint" id="photosHint">사진을 누르면 크게 보기, 대표 및 순서 변경</span>
           </div>
           <div id="photos"></div>
         </div>
@@ -210,6 +221,9 @@
     <span id="vCount"></span>
     <span id="vCoverBadge" class="v-badge hidden">대표 사진</span>
     <span class="sp"></span>
+    <button id="vDownload" class="v-icon-btn" type="button" aria-label="사진 저장" title="사진 저장">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 20h14"/></svg>
+    </button>
     <button id="vClose" class="v-icon-btn" type="button" aria-label="닫기">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
     </button>
@@ -239,10 +253,50 @@
   </div>
 </div>
 
-<div id="sheetBackdrop" class="hidden">
-  <div id="sheet" role="alertdialog" aria-modal="true">
+<!-- 설정 및 백업 하단 시트 -->
+<div id="menuBackdrop" class="hidden">
+  <div id="menuSheet" class="modal-sheet" role="dialog" aria-modal="true" aria-label="설정 및 백업">
     <div class="sheet-handle"></div>
-    <h3 id="sheetTitle"></h3>
+    <h3 class="sheet-heading">일기장 관리</h3>
+    <div class="menu-list">
+      <button id="exportMdBtn" class="menu-item" type="button">
+        <span class="menu-item-main">
+          <b>전체 일기 백업 (읽기용 텍스트)</b>
+          <small>모든 날짜의 글을 마크다운 파일 하나로 내려받기</small>
+        </span>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 3v10M6 9l4 4 4-4M4 16h12"/></svg>
+      </button>
+      <button id="exportJsonBtn" class="menu-item" type="button">
+        <span class="menu-item-main">
+          <b>전체 일기 백업 (원본 JSON)</b>
+          <small>글과 사진 메타데이터 전체를 구조 그대로 보관</small>
+        </span>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M10 3v10M6 9l4 4 4-4M4 16h12"/></svg>
+      </button>
+      <button id="syncNowBtn" class="menu-item" type="button">
+        <span class="menu-item-main">
+          <b>지금 Google Drive와 동기화</b>
+          <small id="cacheStatText">기기 캐시 상태를 확인합니다</small>
+        </span>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.3"/><path d="M16.5 3.5v3.2h-3.2"/></svg>
+      </button>
+      <button id="logoutBtn" class="menu-item danger" type="button">
+        <span class="menu-item-main">
+          <b>로그아웃</b>
+          <small>일기는 Google Drive에 그대로 안전하게 남습니다</small>
+        </span>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 17H4.5A1.5 1.5 0 0 1 3 15.5v-11A1.5 1.5 0 0 1 4.5 3H8"/><path d="M13 14l4-4-4-4M17 10H8"/></svg>
+      </button>
+    </div>
+    <button id="closeMenuBtn" class="sheet-btn full-btn" type="button">닫기</button>
+  </div>
+</div>
+
+<!-- 확인 하단 시트 -->
+<div id="sheetBackdrop" class="hidden">
+  <div id="sheet" class="modal-sheet" role="alertdialog" aria-modal="true">
+    <div class="sheet-handle"></div>
+    <h3 id="sheetTitle" class="sheet-heading"></h3>
     <p id="sheetDesc"></p>
     <div class="sheet-actions">
       <button id="sheetCancel" class="sheet-btn" type="button">취소</button>
@@ -253,7 +307,7 @@
 
 <div id="toast" class="hidden" role="status" aria-live="polite"></div>
 
-<script src="app.js?v=3"></script>
+<script src="app.js?v=4"></script>
 <!-- 구글 로그인 스크립트는 app.js가 준비된 뒤에 불러와야 onGisLoaded를 찾을 수 있음 -->
 <script src="https://accounts.google.com/gsi/client" async onload="onGisLoaded()"></script>
 </body>

@@ -6,6 +6,8 @@ const PHOTO_FOLDER_NAME = '사진';
 const PHOTO_MAX_PX = 1600;
 const THUMB_PX = 240;
 const UPLOAD_CONCURRENCY = 3;
+const PHOTO_CACHE_MAX = 150;
+const EMERGENCY_KEY = 'diary_emergency_draft';
 const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 
@@ -15,22 +17,31 @@ let tokenClient = null;
 let started = false;
 let folderId = null;
 let photoFolderId = null;
+let folderPromise = null;  // 폴더 중복 생성 방지 단일 Promise
+
 let index = {};            // 'YYYY-MM-DD' -> {id, mt}
 let entries = {};          // 'YYYY-MM-DD' -> {text, photos:[{id,name}], cover, mt, local, extra?}
 let pending = {};          // 오프라인 미전송 날짜 -> true
-let photoCache = {};       // 사진 id -> blob URL
+let photoCache = {};       // 사진 id -> object URL
+let photoPending = {};     // 중복 사진 fetch 방지 Promise 맵
+
 let viewYear, viewMonth;
 let currentDate = null;
 let currentTab = 'cal';    // 'cal' | 'feed'
 let photoOnly = false;
 let viewerIndex = 0;
+let memoryDate = null;
 
 // 데이터 유실 방지 가드
-const loadedDates = new Set(); // Drive 로드(또는 신규 빈 날 확정) 완료된 날짜
-const dirty = new Set();       // 수정되어 저장 대기 중인 날짜
+const loadedDates = new Set();
+const dirty = new Set();
 let saveTimer = null;
-const saving = {};             // 날짜별 직렬 저장 큐
-const uploadSlots = {};        // date -> [{tempId, file, previewUrl, status, error, photo}]
+const saving = {};
+const uploadSlots = {};    // date -> [{tempId, file, previewUrl, status, error, photo}]
+
+// 레이어 스택 (안드로이드 뒤로가기 1단계씩 닫힘)
+const layerStack = [];
+let handlingPop = false;
 
 const $ = id => document.getElementById(id);
 const DOW = ['일', '월', '화', '수', '목', '금', '토'];
@@ -40,6 +51,295 @@ const parse = s => { const [y, m, d] = s.split('-').map(Number); return new Date
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const isNetworkError = e => e instanceof TypeError || !navigator.onLine;
 const blank = () => ({ text: '', photos: [], cover: null, mt: null, local: false });
+
+// ===== 동시 실행 제한 큐 (Drive 429 및 모바일 데이터 폭격 방지) =====
+function makeLimiter(max) {
+  let active = 0;
+  const q = [];
+  const next = () => {
+    while (active < max && q.length) {
+      active++;
+      const { fn, resolve, reject } = q.shift();
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => { active--; next(); });
+    }
+  };
+  return fn => new Promise((resolve, reject) => { q.push({ fn, resolve, reject }); next(); });
+}
+const entryFetchLimit = makeLimiter(4);
+const photoFetchLimit = makeLimiter(3);
+
+// ===== IndexedDB 캐시 (5MB 한계 해소 + 사진 기기 캐시) =====
+const IDB = (() => {
+  const DB_NAME = 'diary-db-v1';
+  let dbPromise = null;
+
+  function open() {
+    if (dbPromise) return dbPromise;
+    if (!('indexedDB' in window)) return Promise.resolve(null);
+    dbPromise = new Promise(resolve => {
+      try {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+          if (!db.objectStoreNames.contains('entries')) db.createObjectStore('entries');
+          if (!db.objectStoreNames.contains('photos')) {
+            const st = db.createObjectStore('photos', { keyPath: 'id' });
+            st.createIndex('ts', 'ts');
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return dbPromise;
+  }
+
+  async function tx(store, mode, fn) {
+    const db = await open();
+    if (!db) return null;
+    return new Promise(resolve => {
+      try {
+        const t = db.transaction(store, mode);
+        const st = t.objectStore(store);
+        const r = fn(st);
+        let val;
+        if (r && 'onsuccess' in r) r.onsuccess = () => { val = r.result; };
+        t.oncomplete = () => resolve(val);
+        t.onerror = () => resolve(null);
+        t.onabort = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  return {
+    getKV: key => tx('kv', 'readonly', st => st.get(key)),
+    setKV: (key, val) => tx('kv', 'readwrite', st => st.put(val, key)),
+    putEntry: (date, entry) => tx('entries', 'readwrite', st => st.put(entry, date)),
+    deleteEntry: date => tx('entries', 'readwrite', st => st.delete(date)),
+    getAllEntries: async () => {
+      const db = await open();
+      if (!db) return null;
+      return new Promise(resolve => {
+        const out = {};
+        try {
+          const t = db.transaction('entries', 'readonly');
+          const req = t.objectStore('entries').openCursor();
+          req.onsuccess = e => {
+            const c = e.target.result;
+            if (c) { out[c.key] = c.value; c.continue(); }
+            else resolve(out);
+          };
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    },
+    getPhoto: async id => {
+      const rec = await tx('photos', 'readonly', st => st.get(id));
+      if (!rec || !rec.blob) return null;
+      // 최근 접근 시각 갱신 (비동기, 대기 안 함)
+      tx('photos', 'readwrite', st => st.put({ id, blob: rec.blob, ts: Date.now() }));
+      return rec.blob;
+    },
+    putPhoto: async (id, blob) => {
+      await tx('photos', 'readwrite', st => st.put({ id, blob, ts: Date.now() }));
+      IDB.prunePhotos();
+    },
+    deletePhoto: id => tx('photos', 'readwrite', st => st.delete(id)),
+    countPhotos: () => tx('photos', 'readonly', st => st.count()),
+    prunePhotos: async () => {
+      const db = await open();
+      if (!db) return;
+      try {
+        const t = db.transaction('photos', 'readwrite');
+        const st = t.objectStore('photos');
+        const cntReq = st.count();
+        cntReq.onsuccess = () => {
+          let excess = cntReq.result - PHOTO_CACHE_MAX;
+          if (excess <= 0) return;
+          const cur = st.index('ts').openCursor();
+          cur.onsuccess = e => {
+            const c = e.target.result;
+            if (c && excess > 0) { c.delete(); excess--; c.continue(); }
+          };
+        };
+      } catch {}
+    }
+  };
+})();
+
+// ===== 비상 동기 백업 (앱 휙 닫을 때 단 1글자도 유실 방지) =====
+function saveEmergencyDraft(date) {
+  if (!date || !entries[date] || !loadedDates.has(date)) return;
+  try {
+    const e = entries[date];
+    localStorage.setItem(EMERGENCY_KEY, JSON.stringify({
+      date,
+      text: e.text,
+      photos: e.photos,
+      cover: e.cover,
+      mt: e.mt,
+      extra: e.extra,
+      ts: Date.now()
+    }));
+  } catch {
+    // 썸네일 때문에 실패하면 썸네일 빼고 텍스트+사진목록만이라도 반드시 저장
+    try {
+      const e = entries[date];
+      localStorage.setItem(EMERGENCY_KEY, JSON.stringify({
+        date,
+        text: e.text,
+        photos: e.photos,
+        cover: null,
+        mt: e.mt,
+        extra: e.extra,
+        ts: Date.now()
+      }));
+    } catch {}
+  }
+}
+function clearEmergencyDraft(date) {
+  try {
+    const raw = localStorage.getItem(EMERGENCY_KEY);
+    if (!raw) return;
+    const d = JSON.parse(raw);
+    if (!date || d.date === date) localStorage.removeItem(EMERGENCY_KEY);
+  } catch {}
+}
+
+// ===== 로컬 캐시 로드 & 저장 (localStorage -> IndexedDB 무손실 자동 이관) =====
+async function loadCache() {
+  // 1) IndexedDB 우선 로드
+  const idbIndex = await IDB.getKV('index');
+  const idbPending = await IDB.getKV('pending');
+  const idbEntries = await IDB.getAllEntries();
+
+  if (idbIndex && typeof idbIndex === 'object') index = idbIndex;
+  if (idbPending && typeof idbPending === 'object') pending = idbPending;
+  if (idbEntries && typeof idbEntries === 'object') entries = idbEntries;
+
+  // 2) 기존 localStorage 캐시/미전송 데이터 병합 및 자동 이관
+  let lsIndex = null, lsEntries = null, lsPending = null;
+  try { lsIndex = JSON.parse(localStorage.getItem('index') || 'null'); } catch {}
+  try { lsEntries = JSON.parse(localStorage.getItem('entries') || 'null'); } catch {}
+  try { lsPending = JSON.parse(localStorage.getItem('pending') || 'null'); } catch {}
+
+  if (lsIndex && typeof lsIndex === 'object' && !Object.keys(index).length) {
+    let valid = true;
+    for (const d in lsIndex) if (typeof lsIndex[d] !== 'object') { valid = false; break; }
+    if (valid) { index = lsIndex; IDB.setKV('index', index); }
+  }
+  if (lsPending && typeof lsPending === 'object') {
+    for (const d in lsPending) pending[d] = true;
+    IDB.setKV('pending', pending);
+  }
+  if (lsEntries && typeof lsEntries === 'object') {
+    let migrated = false;
+    for (const d in lsEntries) {
+      const e = lsEntries[d];
+      if (!e) continue;
+      if (!entries[d] || e.local) {
+        entries[d] = e;
+        IDB.putEntry(d, e);
+        migrated = true;
+      }
+    }
+    // 이관 끝났으면 localStorage 5MB 부담 덜어주기 (단, pending이 없을 때만)
+    if (migrated && Object.keys(pending).length === 0) {
+      try { localStorage.removeItem('entries'); } catch {}
+    }
+  }
+
+  // 3) 비상 동기 드래프트 복구 (이전 세션이 저장 중 강제 종료된 경우)
+  try {
+    const raw = localStorage.getItem(EMERGENCY_KEY);
+    if (raw) {
+      const em = JSON.parse(raw);
+      if (em && em.date) {
+        entries[em.date] = {
+          text: em.text || '',
+          photos: Array.isArray(em.photos) ? em.photos : [],
+          cover: em.cover || (entries[em.date]?.cover ?? null),
+          mt: em.mt || null,
+          local: true,
+          extra: em.extra
+        };
+        pending[em.date] = true;
+        loadedDates.add(em.date);
+        IDB.putEntry(em.date, entries[em.date]);
+        IDB.setKV('pending', pending);
+      }
+    }
+  } catch {}
+
+  for (const d in index) if (typeof index[d] !== 'object') { index = {}; break; }
+  for (const d in entries) {
+    if (entries[d] && entries[d].local) {
+      pending[d] = true;
+      loadedDates.add(d);
+    }
+  }
+}
+
+function persistEntryCache(date) {
+  if (!entries[date]) return;
+  IDB.putEntry(date, entries[date]);
+}
+function persistIndex() {
+  IDB.setKV('index', index);
+  try { localStorage.setItem('index', JSON.stringify(index)); } catch {}
+}
+function persistPending() {
+  IDB.setKV('pending', pending);
+  try { localStorage.setItem('pending', JSON.stringify(pending)); } catch {}
+}
+
+function hasEntry(date) { return !!(index[date] || pending[date]); }
+function entryFresh(date) {
+  const e = entries[date];
+  if (!e) return false;
+  if (e.local || pending[date]) return true;
+  if (!index[date]) return false;
+  return e.mt === index[date].mt;
+}
+function isUploading(date) {
+  return (uploadSlots[date] || []).some(s => s.status === 'uploading');
+}
+function anyUploading() {
+  return Object.keys(uploadSlots).some(d => isUploading(d));
+}
+
+// ===== 안드로이드 뒤로가기 레이어 스택 =====
+function pushLayer(name) {
+  if (layerStack[layerStack.length - 1] === name) return;
+  layerStack.push(name);
+  history.pushState({ layer: name, depth: layerStack.length }, '');
+}
+function requestCloseLayer(name) {
+  const idx = layerStack.lastIndexOf(name);
+  if (idx >= 0) history.back();
+  else closeLayerUI(name);
+}
+function closeLayerUI(name) {
+  if (name === 'sheet') closeSheetUI(false);
+  else if (name === 'menu') closeMenuUI();
+  else if (name === 'viewer') closeViewerUI();
+  else if (name === 'day') closeDayUI();
+  else if (name === 'search') closeSearchUI();
+  else if (name === 'year') closeYearUI();
+}
+window.addEventListener('popstate', () => {
+  if (!layerStack.length) return;
+  handlingPop = true;
+  const top = layerStack.pop();
+  try { closeLayerUI(top); } finally { handlingPop = false; }
+});
 
 // ===== 테마 (자동 / 라이트 / 다크 + 삼성 브라우저 상태바 동기화) =====
 const THEME_ICONS = {
@@ -73,18 +373,29 @@ function cycleTheme() {
   showToast(THEME_LABELS[next]);
 }
 
-// ===== 토스트 & 커스텀 하단 확인 시트 =====
+// ===== 토스트 & 커스텀 하단 시트 =====
 let toastTimer = null;
-function showToast(msg, ms = 2200) {
+function showToast(msg, opts = {}) {
+  const ms = typeof opts === 'number' ? opts : (opts.ms ?? 2300);
+  const actionText = typeof opts === 'object' ? opts.actionText : null;
+  const onAction = typeof opts === 'object' ? opts.onAction : null;
   const el = $('toast');
-  el.textContent = msg;
+  el.innerHTML = `<span class="toast-msg">${esc(msg)}</span>`;
+  if (actionText && onAction) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'toast-act';
+    b.textContent = actionText;
+    b.onclick = () => { el.classList.add('hidden'); onAction(); };
+    el.appendChild(b);
+  }
   el.classList.remove('hidden');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
+  if (ms > 0) toastTimer = setTimeout(() => el.classList.add('hidden'), ms);
 }
 
 let sheetResolve = null;
-function confirmSheet({ title, desc, confirmText = '확인', danger = true }) {
+function confirmSheet({ title, desc, confirmText = '확인', danger = true, replaceTop = false }) {
   return new Promise(resolve => {
     sheetResolve = resolve;
     $('sheetTitle').textContent = title;
@@ -93,9 +404,15 @@ function confirmSheet({ title, desc, confirmText = '확인', danger = true }) {
     $('sheetConfirm').textContent = confirmText;
     $('sheetConfirm').classList.toggle('danger', danger);
     $('sheetBackdrop').classList.remove('hidden');
+    if (replaceTop && layerStack.length) {
+      layerStack[layerStack.length - 1] = 'sheet';
+      history.replaceState({ layer: 'sheet', depth: layerStack.length }, '');
+    } else {
+      pushLayer('sheet');
+    }
   });
 }
-function closeSheet(result) {
+function closeSheetUI(result) {
   $('sheetBackdrop').classList.add('hidden');
   if (sheetResolve) {
     const fn = sheetResolve;
@@ -103,47 +420,24 @@ function closeSheet(result) {
     fn(result);
   }
 }
+function answerSheet(result) {
+  const fn = sheetResolve;
+  sheetResolve = null;
+  $('sheetBackdrop').classList.add('hidden');
+  if (layerStack[layerStack.length - 1] === 'sheet') history.back();
+  if (fn) fn(result);
+}
 
-// ===== 로컬 캐시 (기존 키 100% 유지) =====
-function loadCache() {
-  try { index = JSON.parse(localStorage.getItem('index') || '{}'); } catch { index = {}; }
-  try { entries = JSON.parse(localStorage.getItem('entries') || '{}'); } catch { entries = {}; }
-  try { pending = JSON.parse(localStorage.getItem('pending') || '{}'); } catch { pending = {}; }
-  for (const d in index) if (typeof index[d] !== 'object') { index = {}; break; }
-  for (const d in entries) {
-    if (entries[d] && entries[d].local) {
-      pending[d] = true;
-      loadedDates.add(d);
-    }
-  }
+// ===== 설정 및 백업 시트 =====
+async function openMenu() {
+  const totalDays = new Set([...Object.keys(index), ...Object.keys(pending)]).size;
+  const cachedPhotos = (await IDB.countPhotos()) || 0;
+  $('cacheStatText').textContent = `일기 ${totalDays}일, 기기 사진 캐시 ${cachedPhotos}장`;
+  $('menuBackdrop').classList.remove('hidden');
+  pushLayer('menu');
 }
-let cacheTimer = null;
-function persistCache() {
-  clearTimeout(cacheTimer);
-  cacheTimer = setTimeout(() => {
-    try { localStorage.setItem('entries', JSON.stringify(entries)); }
-    catch {
-      const y = String(new Date().getFullYear());
-      for (const d in entries) if (!d.startsWith(y)) entries[d].cover = null;
-      try { localStorage.setItem('entries', JSON.stringify(entries)); } catch {}
-    }
-  }, 300);
-}
-function persistIndex() { try { localStorage.setItem('index', JSON.stringify(index)); } catch {} }
-function persistPending() { try { localStorage.setItem('pending', JSON.stringify(pending)); } catch {} }
-function hasEntry(date) { return !!(index[date] || pending[date]); }
-function entryFresh(date) {
-  const e = entries[date];
-  if (!e) return false;
-  if (e.local || pending[date]) return true;
-  if (!index[date]) return false;
-  return e.mt === index[date].mt;
-}
-function isUploading(date) {
-  return (uploadSlots[date] || []).some(s => s.status === 'uploading');
-}
-function anyUploading() {
-  return Object.keys(uploadSlots).some(d => isUploading(d));
+function closeMenuUI() {
+  $('menuBackdrop').classList.add('hidden');
 }
 
 // ===== 로그인 =====
@@ -197,11 +491,13 @@ function tokenExpired() {
 }
 
 async function logout() {
+  closeMenuUI();
   const ok = await confirmSheet({
     title: '로그아웃할까요?',
     desc: '저장된 일기는 Google Drive에 그대로 남아 있습니다.',
     confirmText: '로그아웃',
-    danger: false
+    danger: false,
+    replaceTop: layerStack[layerStack.length - 1] === 'menu'
   });
   if (!ok) return;
   if (token && window.google) google.accounts.oauth2.revoke(token.access_token);
@@ -233,11 +529,30 @@ async function findOrCreateFolder(name, parent) {
   return c.id;
 }
 
+// 폴더 중복 생성 방지 단일 진입점
+function ensureFolders() {
+  if (folderId && photoFolderId) return Promise.resolve({ folderId, photoFolderId });
+  if (!folderPromise) {
+    folderPromise = (async () => {
+      try {
+        folderId = await findOrCreateFolder(FOLDER_NAME);
+        photoFolderId = await findOrCreateFolder(PHOTO_FOLDER_NAME, folderId);
+        return { folderId, photoFolderId };
+      } catch (e) {
+        folderPromise = null;
+        throw e;
+      }
+    })();
+  }
+  return folderPromise;
+}
+
 async function loadIndex() {
+  const { folderId: fid } = await ensureFolders();
   const found = {};
   let pageToken = '';
   do {
-    const q = `'${folderId}' in parents and name contains '.json' and trashed=false`;
+    const q = `'${fid}' in parents and name contains '.json' and trashed=false`;
     let url = `${API}/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,modifiedTime)&pageSize=1000`;
     if (pageToken) url += '&pageToken=' + pageToken;
     const r = await (await api(url)).json();
@@ -250,9 +565,11 @@ async function loadIndex() {
   index = found;
   persistIndex();
   for (const d in entries) {
-    if (!index[d] && d !== currentDate && !entries[d].local && !pending[d]) delete entries[d];
+    if (!index[d] && d !== currentDate && !entries[d].local && !pending[d]) {
+      delete entries[d];
+      IDB.deleteEntry(d);
+    }
   }
-  persistCache();
 }
 
 async function loadEntry(date) {
@@ -265,7 +582,14 @@ async function loadEntry(date) {
     loadedDates.add(date);
     return entries[date];
   }
-  const raw = await (await api(`${API}/files/${index[date].id}?alt=media`)).json();
+  const raw = await entryFetchLimit(async () =>
+    (await api(`${API}/files/${index[date].id}?alt=media`)).json()
+  );
+  // 대기 사이 사용자가 로컬 수정했으면 덮어쓰지 않음
+  if (entries[date] && (entries[date].local || pending[date])) {
+    loadedDates.add(date);
+    return entries[date];
+  }
   const extra = {};
   for (const k in raw) {
     if (!['date', 'text', 'photos', 'cover'].includes(k)) extra[k] = raw[k];
@@ -279,16 +603,14 @@ async function loadEntry(date) {
     extra: Object.keys(extra).length ? extra : undefined
   };
   loadedDates.add(date);
-  persistCache();
+  persistEntryCache(date);
 
-  // 썸네일 없는 기존 일기 자동 보강
   if (entries[date].photos.length && !entries[date].cover) {
     const ent = entries[date];
     updateCover(ent)
       .then(() => saveEntry(date))
       .then(() => {
         if (viewYear === parse(date).getFullYear() && viewMonth === parse(date).getMonth()) renderGrid();
-        if (currentTab === 'feed') renderFeed();
       })
       .catch(() => {});
   }
@@ -301,15 +623,17 @@ async function ensureMonthEntries(y, m) {
   if (!dates.length) return;
   await Promise.all(dates.map(d => loadEntry(d).catch(() => {})));
   if (viewYear === y && viewMonth === m) renderGrid();
-  if (currentTab === 'feed') renderFeed();
 }
 
 async function ensureAllEntries(onProgress) {
   const dates = Object.keys(index).filter(d => !entryFresh(d));
-  for (let i = 0; i < dates.length; i += 8) {
-    await Promise.all(dates.slice(i, i + 8).map(d => loadEntry(d).catch(() => {})));
-    if (onProgress) onProgress(Math.min(i + 8, dates.length), dates.length);
-  }
+  let done = 0;
+  await Promise.all(dates.map(d =>
+    loadEntry(d).catch(() => {}).finally(() => {
+      done++;
+      if (onProgress) onProgress(done, dates.length);
+    })
+  ));
 }
 
 async function uploadMultipart(meta, blob) {
@@ -325,14 +649,12 @@ function saveEntry(date) {
 }
 
 async function writeEntry(date) {
-  // 안전 가드: 로드 완료 안 된 날짜는 절대 덮어쓰지 않음
   if (!loadedDates.has(date)) return;
   const e = entries[date];
   if (!e) return;
 
   const isEmpty = !e.text.trim() && e.photos.length === 0;
   if (isEmpty) {
-    // 업로드 중인 사진이 있으면 절대 삭제 금지
     if (isUploading(date)) return;
     if (index[date]) {
       await api(`${API}/files/${index[date].id}`, { method: 'DELETE' });
@@ -340,7 +662,8 @@ async function writeEntry(date) {
       persistIndex();
     }
     e.mt = null;
-    persistCache();
+    persistEntryCache(date);
+    clearEmergencyDraft(date);
     return;
   }
 
@@ -357,22 +680,36 @@ async function writeEntry(date) {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body
     })).json();
   } else {
-    if (!folderId) {
-      folderId = await findOrCreateFolder(FOLDER_NAME);
-      photoFolderId = await findOrCreateFolder(PHOTO_FOLDER_NAME, folderId);
-    }
-    r = await uploadMultipart({ name: date + '.json', parents: [folderId] }, new Blob([body], { type: 'application/json' }));
+    const { folderId: fid } = await ensureFolders();
+    r = await uploadMultipart({ name: date + '.json', parents: [fid] }, new Blob([body], { type: 'application/json' }));
   }
   index[date] = { id: r.id, mt: r.modifiedTime };
   e.mt = r.modifiedTime;
   persistIndex();
-  persistCache();
+  persistEntryCache(date);
+  clearEmergencyDraft(date);
 }
 
+// 사진 로드: 메모리 캐시 -> IndexedDB 기기 캐시 -> Drive API (동시 3개 제한)
 async function photoUrl(id) {
   if (photoCache[id]) return photoCache[id];
-  const blob = await (await api(`${API}/files/${id}?alt=media`)).blob();
-  return photoCache[id] = URL.createObjectURL(blob);
+  if (photoPending[id]) return photoPending[id];
+  photoPending[id] = (async () => {
+    try {
+      const cachedBlob = await IDB.getPhoto(id);
+      if (cachedBlob) {
+        return photoCache[id] = URL.createObjectURL(cachedBlob);
+      }
+      const blob = await photoFetchLimit(async () =>
+        (await api(`${API}/files/${id}?alt=media`)).blob()
+      );
+      IDB.putPhoto(id, blob);
+      return photoCache[id] = URL.createObjectURL(blob);
+    } finally {
+      delete photoPending[id];
+    }
+  })();
+  return photoPending[id];
 }
 
 // 고화소(200MP 등) 메모리 절약 + EXIF 회전 자동 반영 리사이즈
@@ -391,9 +728,7 @@ async function resizeImage(blob, max, quality) {
       return await new Promise((resolve, reject) =>
         c.toBlob(b => b ? resolve(b) : reject(new Error('이미지 변환 실패')), 'image/jpeg', quality)
       );
-    } catch {
-      // 일부 포맷은 아래 Image 경로로 폴백
-    }
+    } catch {}
   }
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -409,7 +744,7 @@ async function resizeImage(blob, max, quality) {
     };
     img.onerror = () => {
       URL.revokeObjectURL(objUrl);
-      reject(new Error('지원하지 않는 이미지 형식입니다'));
+      reject(new Error('HEIC 등 미지원 형식은 JPG로 변환해 주세요'));
     };
     img.src = objUrl;
   });
@@ -436,7 +771,7 @@ async function start() {
   $('login').classList.add('hidden');
   $('app').classList.remove('hidden');
   renderGrid();
-  updateDockToday();
+  updateOnThisDay();
   await resync();
   flushPending();
 }
@@ -446,14 +781,10 @@ async function resync() {
   if (!token) return;
   setStatus('동기화 중…');
   try {
-    if (!folderId) {
-      folderId = await findOrCreateFolder(FOLDER_NAME);
-      photoFolderId = await findOrCreateFolder(PHOTO_FOLDER_NAME, folderId);
-    }
     await loadIndex();
     renderGrid();
-    updateDockToday();
-    if (currentTab === 'feed') renderFeed();
+    updateOnThisDay();
+    if (currentTab === 'feed') resetFeed();
     setStatus('');
     if (currentDate && !dirty.has(currentDate) && !isUploading(currentDate) && !entryFresh(currentDate)) {
       const d = currentDate;
@@ -481,12 +812,11 @@ async function flushPending() {
       delete pending[date];
       if (!dirty.has(date)) entries[date].local = false;
       persistPending();
-      persistCache();
+      persistEntryCache(date);
       if (currentDate === date) setSaveState('저장됨', 'saved');
     } catch {}
   }
   renderGrid();
-  updateDockToday();
 }
 
 function setStatus(t) { $('statusText').textContent = t; }
@@ -496,12 +826,49 @@ function setSaveState(t, kind = '') {
   el.className = 'save-chip' + (kind ? ' ' + kind : '');
 }
 
+// ===== N년 전 오늘 =====
+function updateOnThisDay() {
+  const bar = $('onThisDay');
+  const now = new Date();
+  const suffix = `-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const thisY = now.getFullYear();
+  const matches = Object.keys(index)
+    .filter(d => d.endsWith(suffix) && Number(d.slice(0, 4)) < thisY)
+    .sort()
+    .reverse();
+  if (!matches.length) {
+    memoryDate = null;
+    bar.classList.add('hidden');
+    return;
+  }
+  memoryDate = matches[0];
+  const yearsAgo = thisY - Number(memoryDate.slice(0, 4));
+  $('memoryTag').textContent = `${yearsAgo}년 전 오늘`;
+  const e = entries[memoryDate];
+  if (e && e.text.trim()) {
+    $('memoryText').textContent = firstLine(e.text);
+  } else {
+    $('memoryText').textContent = `${memoryDate.replace(/-/g, '.')} 기록 열어보기`;
+    if (token && !e) {
+      loadEntry(memoryDate).then(loaded => {
+        if (memoryDate === matches[0] && loaded.text.trim()) {
+          $('memoryText').textContent = firstLine(loaded.text);
+        }
+      }).catch(() => {});
+    }
+  }
+  bar.classList.remove('hidden');
+}
+
 // ===== 달력 =====
 function firstLine(text) { return text.trim().split('\n')[0].slice(0, 60); }
 
 function updateDockToday() {
   const today = fmt(new Date());
   $('dockTodayLabel').textContent = hasEntry(today) ? '오늘 일기 열기' : '오늘 쓰기';
+  const now = new Date();
+  const isCurrentMonth = viewYear === now.getFullYear() && viewMonth === now.getMonth();
+  $('thisMonthBtn').classList.toggle('hidden', isCurrentMonth || currentTab !== 'cal');
 }
 
 function renderGrid() {
@@ -559,7 +926,37 @@ function moveMonth(delta) {
   ensureMonthEntries(viewYear, viewMonth);
 }
 
-// ===== 달력 / 피드 전환 =====
+function goThisMonth() {
+  const now = new Date();
+  viewYear = now.getFullYear();
+  viewMonth = now.getMonth();
+  renderGrid();
+  ensureMonthEntries(viewYear, viewMonth);
+}
+
+// ===== 피드 보기 (IntersectionObserver 지연 로드 + 무한 스크롤) =====
+let feedDates = [];
+let feedRendered = 0;
+const FEED_PAGE = 20;
+
+const feedCardObserver = new IntersectionObserver(entriesObs => {
+  for (const io of entriesObs) {
+    if (!io.isIntersecting) continue;
+    const card = io.target;
+    feedCardObserver.unobserve(card);
+    hydrateFeedCard(card);
+  }
+}, { rootMargin: '260px 0px' });
+
+const feedSentinelObserver = new IntersectionObserver(entriesObs => {
+  if (entriesObs.some(io => io.isIntersecting)) appendFeedBatch();
+}, { rootMargin: '320px 0px' });
+
+function getAllDatesDesc() {
+  const set = new Set([...Object.keys(index), ...Object.keys(pending)]);
+  return [...set].sort().reverse();
+}
+
 function switchTab(tab) {
   currentTab = tab;
   $('tabCalendar').classList.toggle('active', tab === 'cal');
@@ -571,79 +968,103 @@ function switchTab(tab) {
   $('feedView').classList.toggle('hidden', tab !== 'feed');
   $('dockPrevMonth').classList.toggle('hidden', tab !== 'cal');
   $('dockNextMonth').classList.toggle('hidden', tab !== 'cal');
-  if (tab === 'feed') {
-    renderFeed();
-    loadFeedMissing();
-  }
+  updateDockToday();
+  if (tab === 'feed') resetFeed();
 }
 
-let feedLoading = false;
-async function loadFeedMissing() {
-  if (feedLoading) return;
-  const all = getAllDatesDesc();
-  const missing = all.filter(d => index[d] && !entryFresh(d)).slice(0, 40);
-  if (!missing.length) return;
-  feedLoading = true;
-  try {
-    for (let i = 0; i < missing.length; i += 6) {
-      await Promise.all(missing.slice(i, i + 6).map(d => loadEntry(d).catch(() => {})));
-      if (currentTab === 'feed') renderFeed();
-    }
-  } finally {
-    feedLoading = false;
-  }
-}
-
-function getAllDatesDesc() {
-  const set = new Set([...Object.keys(index), ...Object.keys(pending)]);
-  return [...set].sort().reverse();
-}
-
-function renderFeed() {
+async function resetFeed() {
+  feedCardObserver.disconnect();
+  feedSentinelObserver.disconnect();
   const box = $('feedList');
-  const dates = getAllDatesDesc().filter(date => {
-    if (!photoOnly) return true;
-    const e = entries[date];
-    return e && (e.cover || (e.photos && e.photos.length > 0));
-  });
-  if (!dates.length) {
+  box.innerHTML = '';
+  feedRendered = 0;
+
+  if (photoOnly) {
+    // 사진만 필터: 아직 안 불러온 일기가 있으면 먼저 빠르게 확인
+    const missing = Object.keys(index).filter(d => !entryFresh(d)).length;
+    if (missing > 0 && token) {
+      box.innerHTML = `<div class="feed-empty">사진 일기 찾는 중… (0/${missing})</div>`;
+      await ensureAllEntries((n, t) => {
+        if (currentTab === 'feed' && photoOnly) {
+          box.innerHTML = `<div class="feed-empty">사진 일기 찾는 중… (${n}/${t})</div>`;
+        }
+      });
+      if (currentTab !== 'feed') return;
+      box.innerHTML = '';
+    }
+    feedDates = getAllDatesDesc().filter(date => {
+      const e = entries[date];
+      return e && (e.cover || (e.photos && e.photos.length > 0));
+    });
+  } else {
+    feedDates = getAllDatesDesc();
+  }
+
+  if (!feedDates.length) {
     box.innerHTML = `<div class="feed-empty">${photoOnly ? '사진이 있는 일기가 아직 없습니다' : '작성된 일기가 아직 없습니다'}</div>`;
     return;
   }
-  box.innerHTML = '';
-  for (const date of dates.slice(0, 120)) {
-    const d = parse(date);
-    const e = entries[date];
+
+  appendFeedBatch();
+  feedSentinelObserver.observe($('feedSentinel'));
+}
+
+function buildFeedCardInner(date, e) {
+  const d = parse(date);
+  const photoCount = e && e.photos ? e.photos.length : 0;
+  let html =
+    `<div class="feed-card-head">` +
+    `<span class="feed-date">${d.getMonth() + 1}월 ${d.getDate()}일 ${DOW[d.getDay()]}요일</span>` +
+    `<span class="feed-ym">${d.getFullYear()}년</span>` +
+    `</div>`;
+  if (e && (e.cover || photoCount > 0)) {
+    const pid = e.photos && e.photos[0] ? e.photos[0].id : '';
+    const src = (pid && photoCache[pid]) || e.cover || '';
+    html +=
+      `<div class="feed-photo-wrap">` +
+      `<img data-pid="${esc(pid)}" src="${src}" alt="" loading="lazy">` +
+      (photoCount > 1 ? `<span class="feed-photo-badge">사진 ${photoCount}장</span>` : '') +
+      `</div>`;
+  }
+  if (e && e.text.trim()) {
+    html += `<p class="feed-text">${esc(e.text.trim().slice(0, 220))}</p>`;
+  } else if (!e) {
+    html += `<p class="feed-text" style="color:var(--muted)">불러오는 중…</p>`;
+  }
+  return html;
+}
+
+function appendFeedBatch() {
+  if (feedRendered >= feedDates.length) return;
+  const box = $('feedList');
+  const slice = feedDates.slice(feedRendered, feedRendered + FEED_PAGE);
+  feedRendered += slice.length;
+  for (const date of slice) {
     const card = document.createElement('article');
     card.className = 'feed-card';
-    const photoCount = e && e.photos ? e.photos.length : 0;
-    let html =
-      `<div class="feed-card-head">` +
-      `<span class="feed-date">${d.getMonth() + 1}월 ${d.getDate()}일 ${DOW[d.getDay()]}요일</span>` +
-      `<span class="feed-ym">${d.getFullYear()}년</span>` +
-      `</div>`;
-    if (e && (e.cover || (e.photos && e.photos.length))) {
-      const pid = e.photos && e.photos[0] ? e.photos[0].id : '';
-      const src = (pid && photoCache[pid]) || e.cover || '';
-      html +=
-        `<div class="feed-photo-wrap">` +
-        `<img data-pid="${esc(pid)}" src="${src}" alt="" loading="lazy">` +
-        (photoCount > 1 ? `<span class="feed-photo-badge">사진 ${photoCount}장</span>` : '') +
-        `</div>`;
-    }
-    if (e && e.text.trim()) {
-      html += `<p class="feed-text">${esc(e.text.trim().slice(0, 220))}</p>`;
-    } else if (!e) {
-      html += `<p class="feed-text" style="color:var(--muted)">불러오는 중…</p>`;
-    }
-    card.innerHTML = html;
-    const fImg = card.querySelector('.feed-photo-wrap img');
-    if (fImg && fImg.dataset.pid && !photoCache[fImg.dataset.pid]) {
-      const pid = fImg.dataset.pid;
-      photoUrl(pid).then(u => { fImg.src = u; }).catch(() => {});
-    }
+    card.dataset.date = date;
+    card.innerHTML = buildFeedCardInner(date, entries[date]);
     card.onclick = () => openDay(date);
     box.appendChild(card);
+    feedCardObserver.observe(card);
+  }
+}
+
+async function hydrateFeedCard(card) {
+  const date = card.dataset.date;
+  if (!date) return;
+  let e = entries[date];
+  if (!entryFresh(date) && index[date] && token) {
+    try {
+      e = await loadEntry(date);
+      if (!card.isConnected) return;
+      card.innerHTML = buildFeedCardInner(date, e);
+    } catch {}
+  }
+  const img = card.querySelector('.feed-photo-wrap img');
+  if (img && img.dataset.pid && !photoCache[img.dataset.pid]) {
+    const pid = img.dataset.pid;
+    photoUrl(pid).then(u => { if (card.isConnected) img.src = u; }).catch(() => {});
   }
 }
 
@@ -654,8 +1075,9 @@ function openYear() {
   $('cal').classList.add('hidden');
   $('year').classList.remove('hidden');
   renderYear();
+  pushLayer('year');
 }
-function closeYear() {
+function closeYearUI() {
   $('year').classList.add('hidden');
   $('cal').classList.remove('hidden');
 }
@@ -703,7 +1125,7 @@ function renderYear() {
     div.onclick = () => {
       viewYear = statYear;
       viewMonth = m;
-      closeYear();
+      requestCloseLayer('year');
       switchTab('cal');
       renderGrid();
       ensureMonthEntries(viewYear, viewMonth);
@@ -718,17 +1140,20 @@ function openSearch() {
   $('searchBar').classList.remove('hidden');
   $('results').classList.remove('hidden');
   $('viewTabs').classList.add('hidden');
+  $('onThisDay').classList.add('hidden');
   $('calView').classList.add('hidden');
   $('feedView').classList.add('hidden');
   $('q').focus();
   runSearch();
+  pushLayer('search');
 }
-function closeSearch() {
+function closeSearchUI() {
   $('searchBar').classList.add('hidden');
   $('results').classList.add('hidden');
   $('viewTabs').classList.remove('hidden');
   $('q').value = '';
   $('clearSearch').classList.add('hidden');
+  updateOnThisDay();
   switchTab(currentTab);
 }
 async function runSearch() {
@@ -779,10 +1204,10 @@ function updateMeta() {
   $('dayMeta').textContent = parts.join(', ');
 }
 
-async function openDay(date) {
+async function openDay(date, animate = false) {
   await flush();
   const wasOpen = $('day').classList.contains('open');
-  if (!wasOpen) history.pushState({ day: 1 }, '');
+  if (!wasOpen) pushLayer('day');
   currentDate = date;
   const d = parse(date);
   if (d.getFullYear() !== viewYear || d.getMonth() !== viewMonth) {
@@ -796,6 +1221,13 @@ async function openDay(date) {
   $('dayBody').classList.remove('hidden');
   $('editorBar').classList.remove('hidden');
   $('dayBody').scrollTop = 0;
+
+  if (animate) {
+    const sh = $('daySheet');
+    sh.classList.remove('fade-in');
+    void sh.offsetWidth;
+    sh.classList.add('fade-in');
+  }
 
   $('dayYm').textContent = `${d.getFullYear()}년 ${d.getMonth() + 1}월`;
   $('dayD').textContent = `${d.getDate()}일 ${DOW[d.getDay()]}요일`;
@@ -837,6 +1269,7 @@ async function openDay(date) {
 }
 
 function closeDayUI() {
+  if (currentDate && dirty.has(currentDate)) saveEmergencyDraft(currentDate);
   flush();
   $('text').blur();
   currentDate = null;
@@ -845,57 +1278,72 @@ function closeDayUI() {
   $('dayBody').classList.add('hidden');
   $('editorBar').classList.add('hidden');
   renderGrid();
-  if (currentTab === 'feed') renderFeed();
+  if (currentTab === 'feed') resetFeed();
 }
 
 function moveDay(delta) {
   if (!currentDate) return;
   const d = parse(currentDate);
   d.setDate(d.getDate() + delta);
-  openDay(fmt(d));
+  openDay(fmt(d), true);
 }
 
 function markDirty() {
   if (!currentDate || !loadedDates.has(currentDate)) return;
   dirty.add(currentDate);
   entries[currentDate].local = true;
-  persistCache();
+  saveEmergencyDraft(currentDate);
+  persistEntryCache(currentDate);
   setSaveState('작성 중…');
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 1200);
 }
 
+async function flushDate(date) {
+  dirty.delete(date);
+  if (currentDate === date) setSaveState('저장 중…');
+  try {
+    await saveEntry(date);
+    delete pending[date];
+    if (entries[date] && !dirty.has(date)) entries[date].local = false;
+    persistPending();
+    persistEntryCache(date);
+    if (currentDate === date) setSaveState('저장됨', 'saved');
+    return true;
+  } catch (e) {
+    if (e.message === '로그인 만료') {
+      dirty.add(date);
+      pending[date] = true;
+      persistPending();
+      saveEmergencyDraft(date);
+      if (currentDate === date) setSaveState('로그인 필요', 'warn');
+    } else if (isNetworkError(e)) {
+      pending[date] = true;
+      persistPending();
+      saveEmergencyDraft(date);
+      if (currentDate === date) setSaveState('오프라인, 연결되면 저장', 'warn');
+    } else {
+      dirty.add(date);
+      saveEmergencyDraft(date);
+      if (currentDate === date) setSaveState('저장 실패', 'warn');
+      showToast('저장 실패: ' + e.message);
+    }
+    return false;
+  }
+}
+
 async function flush() {
   clearTimeout(saveTimer);
   const dates = [...dirty];
-  if (!dates.length) return;
-  dirty.clear();
-  if (dates.includes(currentDate)) setSaveState('저장 중…');
+  if (!dates.length) return true;
+  let allOk = true;
   for (const date of dates) {
-    try {
-      await saveEntry(date);
-      delete pending[date];
-      if (entries[date] && !dirty.has(date)) entries[date].local = false;
-      persistPending();
-      persistCache();
-      if (currentDate === date) setSaveState('저장됨', 'saved');
-    } catch (e) {
-      if (e.message === '로그인 만료') {
-        dirty.add(date);
-        if (currentDate === date) setSaveState('로그인 필요', 'warn');
-      } else if (isNetworkError(e)) {
-        pending[date] = true;
-        persistPending();
-        if (currentDate === date) setSaveState('오프라인, 연결되면 저장', 'warn');
-      } else {
-        dirty.add(date);
-        if (currentDate === date) setSaveState('저장 실패', 'warn');
-        showToast('저장 실패: ' + e.message);
-      }
-    }
+    const ok = await flushDate(date);
+    if (!ok) allOk = false;
   }
   renderGrid();
-  if (currentTab === 'feed') renderFeed();
+  updateOnThisDay();
+  return allOk;
 }
 
 // ===== 매거진 포토 그리드 & 낙관적 병렬 업로드 =====
@@ -916,6 +1364,7 @@ function renderPhotos() {
 
   wrap.classList.remove('hidden');
   $('photosCount').textContent = `사진 ${total}장`;
+  $('photosHint').textContent = total > 1 ? '탭해서 크게 보기, 대표 및 순서 변경' : '탭해서 크게 보기 및 저장';
   box.className = total === 1 ? 'n-1' : total === 2 ? 'n-2' : total === 3 ? 'n-3' : 'n-many';
   box.innerHTML = '';
 
@@ -978,20 +1427,18 @@ async function uploadOneSlot(date, slot) {
   slot.error = null;
   if (currentDate === date) renderPhotos();
   try {
-    if (!photoFolderId) {
-      folderId = await findOrCreateFolder(FOLDER_NAME);
-      photoFolderId = await findOrCreateFolder(PHOTO_FOLDER_NAME, folderId);
-    }
+    const { photoFolderId: pfid } = await ensureFolders();
     const blob = await resizeImage(slot.file, PHOTO_MAX_PX, 0.85);
     const name = `${date}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`;
-    const r = await uploadMultipart({ name, parents: [photoFolderId] }, blob);
+    const r = await uploadMultipart({ name, parents: [pfid] }, blob);
     photoCache[r.id] = URL.createObjectURL(blob);
+    IDB.putPhoto(r.id, blob);
     slot.photo = { id: r.id, name, blob };
     slot.status = 'done';
     return true;
   } catch (err) {
     slot.status = 'failed';
-    slot.error = err.message === '로그인 만료' ? '로그인 필요' : '실패';
+    slot.error = err.message === '로그인 만료' ? '로그인 필요' : (err.message || '실패');
     if (currentDate === date) renderPhotos();
     return false;
   }
@@ -1003,7 +1450,6 @@ async function commitDoneSlots(date) {
   if (!list || !e) return 0;
   let added = 0;
   let needCover = false;
-  // 완료된 슬롯을 선택 순서대로 확정
   const remaining = [];
   for (const s of list) {
     if (s.status === 'done' && s.photo) {
@@ -1025,8 +1471,10 @@ async function commitDoneSlots(date) {
   if (added > 0) {
     dirty.add(date);
     e.local = true;
+    saveEmergencyDraft(date);
     if (currentDate === date) renderPhotos();
-    await flush();
+    await flushDate(date);
+    renderGrid();
   }
   return added;
 }
@@ -1048,7 +1496,6 @@ async function addPhotos(files) {
   }));
   uploadSlots[date].push(...newSlots);
   renderPhotos();
-  // 사진 영역이 바로 보이도록 부드럽게 스크롤
   requestAnimationFrame(() => {
     const wrap = $('photosWrap');
     if (wrap) wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -1056,7 +1503,6 @@ async function addPhotos(files) {
 
   setSaveState(`사진 ${newSlots.length}장 올리는 중…`);
 
-  // 최대 UPLOAD_CONCURRENCY 개씩 병렬 업로드
   let cursor = 0;
   let failed = 0;
   async function worker() {
@@ -1070,7 +1516,7 @@ async function addPhotos(files) {
 
   const added = await commitDoneSlots(date);
   if (failed > 0) {
-    showToast(`사진 ${failed}장 업로드 실패, 사진의 재시도를 눌러 주세요`, 3000);
+    showToast(`사진 ${failed}장 업로드 실패, 사진의 재시도를 눌러 주세요`, 3200);
   } else if (added > 0) {
     showToast(added === 1 ? '사진을 추가했습니다' : `사진 ${added}장을 추가했습니다`);
   }
@@ -1105,21 +1551,29 @@ async function deletePhotoAt(idx) {
   if (wasFirst) await updateCover(e).catch(() => {});
   dirty.add(date);
   e.local = true;
+  saveEmergencyDraft(date);
   renderPhotos();
 
-  // 뷰어 갱신 또는 닫기
   if (!$('viewer').classList.contains('hidden')) {
     if (!e.photos.length) {
-      history.back();
+      requestCloseLayer('viewer');
     } else {
       viewerIndex = Math.min(idx, e.photos.length - 1);
       showViewerImg();
     }
   }
 
-  await flush();
-  try { await api(`${API}/files/${p.id}`, { method: 'DELETE' }); } catch {}
-  showToast('사진을 삭제했습니다');
+  // 원자성 보장: JSON이 Drive에 성공적으로 반영된 뒤에만 사진 파일 삭제
+  const saved = await flushDate(date);
+  renderGrid();
+  if (saved) {
+    try { await api(`${API}/files/${p.id}`, { method: 'DELETE' }); } catch {}
+    IDB.deletePhoto(p.id);
+    if (photoCache[p.id]) { URL.revokeObjectURL(photoCache[p.id]); delete photoCache[p.id]; }
+    showToast('사진을 삭제했습니다');
+  } else {
+    showToast('연결이 복구되면 삭제가 반영됩니다', 3000);
+  }
 }
 
 async function movePhoto(i, dir) {
@@ -1134,7 +1588,8 @@ async function movePhoto(i, dir) {
   if (i === 0 || j === 0) await updateCover(e).catch(() => {});
   dirty.add(date);
   e.local = true;
-  flush();
+  saveEmergencyDraft(date);
+  flushDate(date).then(renderGrid);
 }
 
 async function setCoverPhoto(idx) {
@@ -1149,8 +1604,86 @@ async function setCoverPhoto(idx) {
   await updateCover(e).catch(() => {});
   dirty.add(date);
   e.local = true;
-  flush();
+  saveEmergencyDraft(date);
+  flushDate(date).then(renderGrid);
   showToast('달력 대표 사진으로 지정했습니다');
+}
+
+async function downloadCurrentPhoto() {
+  if (!currentDate || !entries[currentDate]) return;
+  const p = entries[currentDate].photos[viewerIndex];
+  if (!p) return;
+  try {
+    const url = await photoUrl(p.id);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `일기장_${currentDate}_${viewerIndex + 1}.jpg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    showToast('사진을 저장했습니다');
+  } catch {
+    showToast('사진 저장에 실패했습니다');
+  }
+}
+
+// ===== 원클릭 전체 일기 백업 (마크다운 / JSON) =====
+let exporting = false;
+async function exportAll(format) {
+  if (exporting) return;
+  exporting = true;
+  requestCloseLayer('menu');
+  try {
+    const missing = Object.keys(index).filter(d => !entryFresh(d)).length;
+    if (missing > 0) {
+      showToast(`전체 일기 불러오는 중… (0/${missing})`, { ms: 0 });
+      await ensureAllEntries((n, t) => {
+        if (n % 5 === 0 || n === t) showToast(`전체 일기 불러오는 중… (${n}/${t})`, { ms: 0 });
+      });
+    }
+    const allDates = getAllDatesDesc().reverse(); // 오래된 순
+    if (!allDates.length) {
+      showToast('백업할 일기가 없습니다');
+      return;
+    }
+
+    const stamp = fmt(new Date()).replace(/-/g, '');
+    let blob, filename;
+    if (format === 'json') {
+      const data = allDates.map(date => {
+        const e = entries[date] || blank();
+        return { date, text: e.text || '', photos: e.photos || [] };
+      });
+      blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), count: data.length, entries: data }, null, 2)], { type: 'application/json;charset=utf-8' });
+      filename = `일기장_백업_${stamp}.json`;
+    } else {
+      const lines = [`# 일기장 백업 (${fmt(new Date())}, 총 ${allDates.length}일)\n`];
+      for (const date of allDates) {
+        const e = entries[date] || blank();
+        const d = parse(date);
+        lines.push(`\n## ${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일 (${DOW[d.getDay()]})`);
+        if (e.text && e.text.trim()) lines.push('\n' + e.text.trim());
+        if (e.photos && e.photos.length) {
+          lines.push(`\n[사진 ${e.photos.length}장: ${e.photos.map(p => p.name).join(', ')}]`);
+        }
+        lines.push('\n---');
+      }
+      blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+      filename = `일기장_백업_${stamp}.md`;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`총 ${allDates.length}일 백업 파일을 내려받았습니다`);
+  } finally {
+    exporting = false;
+  }
 }
 
 // ===== 풀스크린 뷰어 (핀치 줌 + 더블탭 + 스와이프) =====
@@ -1169,7 +1702,7 @@ function openViewer(i) {
   viewerIndex = i;
   showViewerImg();
   $('viewer').classList.remove('hidden');
-  history.pushState({ viewer: 1 }, '');
+  pushLayer('viewer');
 }
 
 function showViewerImg() {
@@ -1209,10 +1742,9 @@ function closeViewerUI() {
   $('viewer').classList.add('hidden');
 }
 
-// 뷰어 터치 제스처 (핀치 줌, 더블탭, 드래그, 좌우 넘김, 아래로 닫기)
 (function bindViewerGestures() {
   const stage = $('vStage');
-  let mode = null; // 'drag' | 'pinch'
+  let mode = null;
   let startX = 0, startY = 0, baseTx = 0, baseTy = 0;
   let startDist = 0, baseScale = 1;
   let lastTap = 0;
@@ -1266,7 +1798,7 @@ function closeViewerUI() {
       if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.3) {
         viewerMove(dx < 0 ? 1 : -1);
       } else if (dy > 95 && Math.abs(dy) > Math.abs(dx) * 1.4) {
-        history.back();
+        requestCloseLayer('viewer');
       }
     }
     if (e.touches.length === 0) mode = null;
@@ -1293,7 +1825,30 @@ function closeViewerUI() {
   }, { passive: true });
 })();
 
-// ===== 삼성 브라우저 가상 키보드 높이 대응 =====
+// ===== 하루 화면 좌우 스와이프 (키보드 닫힘 시 어제/내일 이동) =====
+(function bindDaySwipe() {
+  const el = $('dayBody');
+  let sx = null, sy = null;
+  el.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) return;
+    if (document.body.classList.contains('kbd-open')) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+  }, { passive: true });
+  el.addEventListener('touchend', e => {
+    if (sx === null || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    sx = sy = null;
+    if (document.body.classList.contains('kbd-open')) return;
+    if (window.getSelection && window.getSelection().toString()) return;
+    if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.7) {
+      moveDay(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
+})();
+
+// ===== 삼성 브라우저 가상 키보드 높이 + offsetTop 칼고정 =====
 (function bindViewport() {
   const vv = window.visualViewport;
   if (!vv) return;
@@ -1302,10 +1857,8 @@ function closeViewerUI() {
     if (vv.height > fullH) fullH = vv.height;
     const kbdOpen = (fullH - vv.height) > 120;
     document.documentElement.style.setProperty('--vv-height', vv.height + 'px');
+    document.documentElement.style.setProperty('--vv-top', Math.max(0, vv.offsetTop) + 'px');
     document.body.classList.toggle('kbd-open', kbdOpen);
-    if (kbdOpen && $('day').classList.contains('open')) {
-      window.scrollTo(0, 0);
-    }
   }
   vv.addEventListener('resize', sync);
   vv.addEventListener('scroll', sync);
@@ -1336,20 +1889,23 @@ function insertCurrentTime() {
   markDirty();
 }
 
-// ===== 뒤로가기 처리 =====
-window.addEventListener('popstate', () => {
-  if (!$('viewer').classList.contains('hidden')) closeViewerUI();
-  else if ($('day').classList.contains('open')) closeDayUI();
-});
-
 // ===== 이벤트 연결 =====
 $('loginBtn').onclick = () => tokenClient.requestAccessToken();
 $('reloginBtn').onclick = () => {
   if (!tokenClient) { showToast('인터넷 연결을 확인해 주세요'); return; }
   tokenClient.requestAccessToken({ prompt: '' });
 };
-$('logoutBtn').onclick = logout;
 $('themeBtn').onclick = cycleTheme;
+$('moreBtn').onclick = openMenu;
+$('closeMenuBtn').onclick = () => requestCloseLayer('menu');
+$('menuBackdrop').onclick = e => { if (e.target === $('menuBackdrop')) requestCloseLayer('menu'); };
+$('exportMdBtn').onclick = () => exportAll('md');
+$('exportJsonBtn').onclick = () => exportAll('json');
+$('syncNowBtn').onclick = () => {
+  requestCloseLayer('menu');
+  flushPending().then(resync).then(() => showToast('Google Drive와 동기화를 마쳤습니다'));
+};
+$('logoutBtn').onclick = logout;
 
 $('prevMonth').onclick = () => moveMonth(-1);
 $('nextMonth').onclick = () => moveMonth(1);
@@ -1358,25 +1914,27 @@ $('dockNextMonth').onclick = () => moveMonth(1);
 $('todayTopBtn').onclick = () => openDay(fmt(new Date()));
 $('dockToday').onclick = () => openDay(fmt(new Date()));
 $('monthTitleBtn').onclick = openYear;
+$('thisMonthBtn').onclick = goThisMonth;
+$('onThisDay').onclick = () => { if (memoryDate) openDay(memoryDate); };
 
 $('tabCalendar').onclick = () => switchTab('cal');
 $('tabFeed').onclick = () => switchTab('feed');
 $('photoOnlyBtn').onclick = () => {
   photoOnly = !photoOnly;
   $('photoOnlyBtn').setAttribute('aria-pressed', String(photoOnly));
-  renderFeed();
+  resetFeed();
 };
 
 $('prevYear').onclick = () => { statYear--; renderYear(); };
 $('nextYear').onclick = () => { statYear++; renderYear(); };
-$('closeYear').onclick = closeYear;
+$('closeYear').onclick = () => requestCloseLayer('year');
 
 $('searchBtn').onclick = openSearch;
-$('closeSearch').onclick = closeSearch;
+$('closeSearch').onclick = () => requestCloseLayer('search');
 $('clearSearch').onclick = () => { $('q').value = ''; $('q').focus(); runSearch(); };
 $('q').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 250); };
 
-$('backBtn').onclick = () => history.back();
+$('backBtn').onclick = () => requestCloseLayer('day');
 $('prevDay').onclick = () => moveDay(-1);
 $('nextDay').onclick = () => moveDay(1);
 
@@ -1389,7 +1947,6 @@ $('text').oninput = () => {
 };
 $('text').onblur = flush;
 
-// 클립보드 이미지 붙여넣기 & 드래그앤드롭
 $('text').addEventListener('paste', e => {
   const items = e.clipboardData?.items;
   if (!items) return;
@@ -1426,29 +1983,30 @@ $('cameraInput').onchange = () => { addPhotos($('cameraInput').files); $('camera
 // 뷰어 버튼
 $('vPrev').onclick = e => { e.stopPropagation(); viewerMove(-1); };
 $('vNext').onclick = e => { e.stopPropagation(); viewerMove(1); };
-$('vClose').onclick = () => history.back();
+$('vClose').onclick = () => requestCloseLayer('viewer');
+$('vDownload').onclick = downloadCurrentPhoto;
 $('vSetCover').onclick = () => setCoverPhoto(viewerIndex);
 $('vMoveLeft').onclick = () => movePhoto(viewerIndex, -1);
 $('vMoveRight').onclick = () => movePhoto(viewerIndex, 1);
 $('vDelete').onclick = () => deletePhotoAt(viewerIndex);
 
 // 확인 시트
-$('sheetCancel').onclick = () => closeSheet(false);
-$('sheetConfirm').onclick = () => closeSheet(true);
-$('sheetBackdrop').onclick = e => { if (e.target === $('sheetBackdrop')) closeSheet(false); };
+$('sheetCancel').onclick = () => answerSheet(false);
+$('sheetConfirm').onclick = () => answerSheet(true);
+$('sheetBackdrop').onclick = e => { if (e.target === $('sheetBackdrop')) answerSheet(false); };
 
 document.addEventListener('keydown', e => {
-  if (!$('sheetBackdrop').classList.contains('hidden')) {
-    if (e.key === 'Escape') closeSheet(false);
+  if (e.key === 'Escape' && layerStack.length) {
+    requestCloseLayer(layerStack[layerStack.length - 1]);
     return;
   }
   if ($('viewer').classList.contains('hidden')) return;
   if (e.key === 'ArrowLeft') viewerMove(-1);
   else if (e.key === 'ArrowRight') viewerMove(1);
-  else if (e.key === 'Escape') history.back();
 });
 
 window.addEventListener('beforeunload', e => {
+  if (currentDate && dirty.has(currentDate)) saveEmergencyDraft(currentDate);
   flush();
   if (anyUploading()) {
     e.preventDefault();
@@ -1456,7 +2014,11 @@ window.addEventListener('beforeunload', e => {
   }
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { flush(); return; }
+  if (document.hidden) {
+    if (currentDate && dirty.has(currentDate)) saveEmergencyDraft(currentDate);
+    flush();
+    return;
+  }
   if (!started) return;
   if (token && token.expires_at < Date.now()) tokenExpired();
   else resync();
@@ -1467,16 +2029,28 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
   if (getThemePref() === 'auto') applyTheme('auto');
 });
 
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+// PWA 서비스 워커 등록 및 새 버전 자동 안내
+if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController) return;
+    showToast('새 버전이 준비되었습니다', {
+      ms: 8000,
+      actionText: '적용',
+      onAction: () => location.reload()
+    });
+  });
+}
 
 // ===== 시작 =====
-{
+(async function init() {
   applyTheme(getThemePref());
   const now = new Date();
   viewYear = now.getFullYear();
   viewMonth = now.getMonth();
-  loadCache();
+  await loadCache();
   loadToken();
   if (token) start();
   else showLogin();
-}
+})();
