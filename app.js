@@ -1249,7 +1249,7 @@ async function openDay(date, animate = false) {
     ta.disabled = false;
     autoResizeText();
     updateMeta();
-    renderPhotos();
+    renderPhotos(0);
     setSaveState(pending[date] ? '오프라인, 연결되면 저장' : '', pending[date] ? 'warn' : '');
   } catch (err) {
     if (currentDate !== date) return;
@@ -1346,34 +1346,98 @@ async function flush() {
   return allOk;
 }
 
-// ===== 매거진 포토 그리드 & 낙관적 병렬 업로드 =====
-function renderPhotos() {
+// ===== 인스타그램 스타일 정사각형 사진 캐러셀 & 낙관적 병렬 업로드 =====
+let carouselIdx = 0;
+let carouselTotal = 0;
+
+function updateCarouselUI() {
+  const counter = $('photoCounter');
+  const dots = $('photoDots');
+  const prevBtn = $('carPrev');
+  const nextBtn = $('carNext');
+
+  if (!carouselTotal) {
+    counter.classList.add('hidden');
+    dots.classList.add('hidden');
+    prevBtn.classList.add('hidden');
+    nextBtn.classList.add('hidden');
+    return;
+  }
+
+  carouselIdx = Math.max(0, Math.min(carouselIdx, carouselTotal - 1));
+  counter.textContent = `${carouselIdx + 1}/${carouselTotal}`;
+  counter.classList.remove('hidden');
+
+  if (carouselTotal <= 1) {
+    dots.classList.add('hidden');
+    prevBtn.classList.add('hidden');
+    nextBtn.classList.add('hidden');
+    return;
+  }
+
+  prevBtn.classList.toggle('hidden', carouselIdx <= 0);
+  nextBtn.classList.toggle('hidden', carouselIdx >= carouselTotal - 1);
+
+  // 슬라이딩 도트 (최대 7개 표시, 많으면 양 끝점 축소)
+  dots.classList.remove('hidden');
+  dots.innerHTML = '';
+  const maxDots = 7;
+  let start = 0;
+  let end = carouselTotal;
+  if (carouselTotal > maxDots) {
+    start = Math.max(0, Math.min(carouselIdx - 3, carouselTotal - maxDots));
+    end = start + maxDots;
+  }
+  for (let i = start; i < end; i++) {
+    const sp = document.createElement('span');
+    if (i === carouselIdx) sp.className = 'active';
+    else if (carouselTotal > maxDots && ((i === start && start > 0) || (i === end - 1 && end < carouselTotal))) {
+      sp.className = 'edge';
+    }
+    dots.appendChild(sp);
+  }
+}
+
+function scrollCarouselTo(idx, smooth = true) {
+  const track = $('photos');
+  if (!track || !carouselTotal) return;
+  const clamped = Math.max(0, Math.min(idx, carouselTotal - 1));
+  carouselIdx = clamped;
+  const w = track.clientWidth;
+  if (w > 0) {
+    track.scrollTo({ left: clamped * w, behavior: smooth ? 'smooth' : 'auto' });
+  }
+  updateCarouselUI();
+}
+
+function renderPhotos(focusIdx = null) {
   if (!currentDate || !entries[currentDate]) return;
-  const box = $('photos');
+  const track = $('photos');
   const wrap = $('photosWrap');
   const photos = entries[currentDate].photos;
   const slots = uploadSlots[currentDate] || [];
   const total = photos.length + slots.length;
+  carouselTotal = total;
 
   updateMeta();
   if (!total) {
     wrap.classList.add('hidden');
-    box.innerHTML = '';
+    track.innerHTML = '';
+    carouselIdx = 0;
+    updateCarouselUI();
     return;
   }
 
   wrap.classList.remove('hidden');
-  $('photosCount').textContent = `사진 ${total}장`;
-  $('photosHint').textContent = total > 1 ? '탭해서 크게 보기, 대표 및 순서 변경' : '탭해서 크게 보기 및 저장';
-  box.className = total === 1 ? 'n-1' : total === 2 ? 'n-2' : total === 3 ? 'n-3' : 'n-many';
-  box.innerHTML = '';
+  $('photosHint').textContent = total > 1 ? '좌우로 넘겨보기, 탭해서 크게 보기 및 순서 변경' : '탭해서 크게 보기 및 저장';
+  track.innerHTML = '';
 
   photos.forEach((p, i) => {
     const div = document.createElement('div');
     div.className = 'ph';
     const img = document.createElement('img');
     img.alt = p.name;
-    img.loading = 'lazy';
+    img.loading = i <= 1 ? 'eager' : 'lazy';
     if (photoCache[p.id]) img.src = photoCache[p.id];
     else photoUrl(p.id).then(u => { img.src = u; }).catch(() => {});
     div.appendChild(img);
@@ -1384,7 +1448,7 @@ function renderPhotos() {
       div.appendChild(tag);
     }
     div.onclick = () => openViewer(i);
-    box.appendChild(div);
+    track.appendChild(div);
   });
 
   slots.forEach(slot => {
@@ -1406,8 +1470,13 @@ function renderPhotos() {
       cancelBtn.onclick = ev => { ev.stopPropagation(); removeUploadSlot(currentDate, slot.tempId); };
     }
     div.appendChild(ov);
-    box.appendChild(div);
+    track.appendChild(div);
   });
+
+  const targetIdx = focusIdx !== null ? focusIdx : Math.min(carouselIdx, total - 1);
+  carouselIdx = Math.max(0, targetIdx);
+  updateCarouselUI();
+  requestAnimationFrame(() => scrollCarouselTo(carouselIdx, false));
 }
 
 function removeUploadSlot(date, tempId) {
@@ -1494,12 +1563,10 @@ async function addPhotos(files) {
     error: null,
     photo: null
   }));
+  const firstNewIdx = entries[date].photos.length + uploadSlots[date].length;
   uploadSlots[date].push(...newSlots);
-  renderPhotos();
-  requestAnimationFrame(() => {
-    const wrap = $('photosWrap');
-    if (wrap) wrap.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  });
+  renderPhotos(firstNewIdx);
+  $('dayBody').scrollTo({ top: 0, behavior: 'smooth' });
 
   setSaveState(`사진 ${newSlots.length}장 올리는 중…`);
 
@@ -1717,7 +1784,7 @@ function showViewerImg() {
       if (entries[currentDate] && entries[currentDate].photos[viewerIndex]?.id === p.id) img.src = u;
     }).catch(() => {});
   }
-  $('vCount').textContent = `${viewerIndex + 1} / ${photos.length}`;
+  $('vCount').textContent = `${viewerIndex + 1}/${photos.length}`;
   $('vCoverBadge').classList.toggle('hidden', viewerIndex !== 0);
   $('vPrev').style.visibility = viewerIndex > 0 ? '' : 'hidden';
   $('vNext').style.visibility = viewerIndex < photos.length - 1 ? '' : 'hidden';
@@ -1740,6 +1807,9 @@ function viewerMove(dir) {
 function closeViewerUI() {
   resetZoom(false);
   $('viewer').classList.add('hidden');
+  if (currentDate && entries[currentDate] && entries[currentDate].photos.length) {
+    scrollCarouselTo(viewerIndex, false);
+  }
 }
 
 (function bindViewerGestures() {
@@ -1825,13 +1895,14 @@ function closeViewerUI() {
   }, { passive: true });
 })();
 
-// ===== 하루 화면 좌우 스와이프 (키보드 닫힘 시 어제/내일 이동) =====
+// ===== 하루 화면 좌우 스와이프 (키보드 닫힘 시 어제/내일 이동, 사진 캐러셀 제외) =====
 (function bindDaySwipe() {
   const el = $('dayBody');
   let sx = null, sy = null;
   el.addEventListener('touchstart', e => {
     if (e.touches.length !== 1) return;
     if (document.body.classList.contains('kbd-open')) return;
+    if (e.target.closest('#photosWrap')) return;
     sx = e.touches[0].clientX;
     sy = e.touches[0].clientY;
   }, { passive: true });
@@ -1979,6 +2050,27 @@ $('insertTime').onclick = insertCurrentTime;
 $('hideKbd').onclick = () => $('text').blur();
 $('fileInput').onchange = () => { addPhotos($('fileInput').files); $('fileInput').value = ''; };
 $('cameraInput').onchange = () => { addPhotos($('cameraInput').files); $('cameraInput').value = ''; };
+
+// 캐러셀 스크롤 인덱스 동기화 & PC 좌우 화살표
+(function bindCarousel() {
+  const track = $('photos');
+  let raf = null;
+  track.addEventListener('scroll', () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = null;
+      const w = track.clientWidth;
+      if (!w || !carouselTotal) return;
+      const idx = Math.round(track.scrollLeft / w);
+      if (idx !== carouselIdx) {
+        carouselIdx = idx;
+        updateCarouselUI();
+      }
+    });
+  }, { passive: true });
+  $('carPrev').onclick = e => { e.stopPropagation(); scrollCarouselTo(carouselIdx - 1, true); };
+  $('carNext').onclick = e => { e.stopPropagation(); scrollCarouselTo(carouselIdx + 1, true); };
+})();
 
 // 뷰어 버튼
 $('vPrev').onclick = e => { e.stopPropagation(); viewerMove(-1); };

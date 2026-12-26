@@ -13,7 +13,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Gowun+Batang:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
-<link rel="stylesheet" href="style.css?v=4">
+<link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
 
@@ -171,14 +171,19 @@
           </div>
           <b id="dayD"></b>
         </div>
-        <textarea id="text" placeholder="오늘 어떤 하루였나요?" rows="5"></textarea>
         <div id="photosWrap" class="hidden">
-          <div class="photos-head">
-            <span id="photosCount"></span>
-            <span class="photos-hint" id="photosHint">사진을 누르면 크게 보기, 대표 및 순서 변경</span>
+          <div class="carousel-stage">
+            <div id="photos" class="carousel-track"></div>
+            <span id="photoCounter" class="carousel-counter hidden"></span>
+            <button id="carPrev" class="car-nav prev hidden" type="button" aria-label="이전 사진">‹</button>
+            <button id="carNext" class="car-nav next hidden" type="button" aria-label="다음 사진">›</button>
           </div>
-          <div id="photos"></div>
+          <div class="carousel-footer">
+            <div id="photoDots" class="carousel-dots hidden" aria-hidden="true"></div>
+            <span class="photos-hint" id="photosHint"></span>
+          </div>
         </div>
+        <textarea id="text" placeholder="오늘 어떤 하루였나요?" rows="5"></textarea>
       </div>
     </div>
 
@@ -307,7 +312,7 @@
 
 <div id="toast" class="hidden" role="status" aria-live="polite"></div>
 
-<script src="app.js?v=4"></script>
+<script src="app.js?v=5"></script>
 <!-- 구글 로그인 스크립트는 app.js가 준비된 뒤에 불러와야 onGisLoaded를 찾을 수 있음 -->
 <script src="https://accounts.google.com/gsi/client" async onload="onGisLoaded()"></script>
 </body>
